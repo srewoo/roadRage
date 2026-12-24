@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "RoadRage",
+  "short_name": "RoadRage",
+  "version": "1.1.0",
+  "description": "Helmet-camera motorcycle road racing. Change lanes, kick rivals and race a coastal road by day or at dusk.",
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "action": {
+    "default_title": "Play RoadRage",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  }
+}

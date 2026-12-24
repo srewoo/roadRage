@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+.DS_Store
+.agent/
+playwright-mcp/
+.playwright-mcp/
+.agents/
+dist-extension/
+brag-output
+assets-source/
