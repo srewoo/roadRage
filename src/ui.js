@@ -262,7 +262,7 @@
     content(action.querySelector('span'), paused ? 'RESUME RIDE' : finished ? 'RIDE AGAIN' : 'RIDE');
     content(nodes['change-event-btn'], paused ? 'Ride settings →' : 'Change event →');
     content(nodes['resume-note'], touchCapable ? 'Resume, then begin a fresh touch to ride.' : 'Your ride is paused. Pick up where you left off.');
-    const setup = [s.course,weather,s.transmission,s.gameMode,s.aiDifficulty,s.tuning,s.dynamicWeather,s.championship?.active,ready || finished,touchCapable,motionState.enabled].join('/');
+    const setup = [s.course,weather,s.transmission,s.gameMode,s.aiDifficulty,s.tuning,s.dynamicWeather,s.takedowns,s.trafficEnabled,s.championship?.active,ready || finished,touchCapable,motionState.enabled].join('/');
     if (setup !== previousSetup) {
       previousSetup = setup;
       setupButtons.forEach(button => {
@@ -280,6 +280,16 @@
         nodes['dynamic-weather-btn'].disabled = !(ready || finished);
         nodes['dynamic-weather-btn'].setAttribute('aria-pressed', String(Boolean(s.dynamicWeather)));
         content(nodes['dynamic-weather-btn'].querySelector('b'), s.dynamicWeather ? 'Dry → Rain' : 'Off');
+      }
+      if (nodes['takedowns-btn']) {
+        nodes['takedowns-btn'].disabled = !(ready || finished);
+        nodes['takedowns-btn'].setAttribute('aria-pressed', String(Boolean(s.takedowns)));
+        content(nodes['takedowns-btn'].querySelector('b'), s.takedowns ? 'On (F)' : 'Off');
+      }
+      if (nodes['traffic-btn']) {
+        nodes['traffic-btn'].disabled = !(ready || finished);
+        nodes['traffic-btn'].setAttribute('aria-pressed', String(Boolean(s.trafficEnabled)));
+        content(nodes['traffic-btn'].querySelector('b'), s.trafficEnabled ? 'On' : 'Off');
       }
       if (nodes['champ-btn']) {
         nodes['champ-btn'].disabled = !(ready || finished);
@@ -388,7 +398,8 @@
     }
     previousSector = s.sector;
     const contact = s.impact?.type === 'rider' && s.impact.age < .85 && s.impact.severity > .12;
-    const alert = racing && !crash && (s.barrierContact ? 'GUARDRAIL SCRAPE' : contact ? 'RIDER CONTACT' : splitNotice && s.time < splitNotice.end ? splitNotice.text : s.offroad ? 'OFF ROAD · LOW GRIP' : s.time < 1.25 ? (s.perfectStart ? 'PERFECT START!' : 'GO!') : s.speed < 1 ? (touchCapable ? (touchBlocked ? 'LIFT FINGERS TO RESET' : 'TOUCH & HOLD TO RIDE') : 'HOLD W OR ↑ TO RIDE') : '');
+    const koNotice = s.takedownNotice && s.time < s.takedownNotice.until ? 'TAKEDOWN! · ' + s.takedownNotice.name.toUpperCase() + ' OUT' : '';
+    const alert = racing && !crash && (koNotice || (s.barrierContact ? 'GUARDRAIL SCRAPE' : contact ? 'RIDER CONTACT' : splitNotice && s.time < splitNotice.end ? splitNotice.text : s.offroad ? 'OFF ROAD · LOW GRIP' : s.time < 1.25 ? (s.perfectStart ? 'PERFECT START!' : 'GO!') : s.speed < 1 ? (touchCapable ? (touchBlocked ? 'LIFT FINGERS TO RESET' : 'TOUCH & HOLD TO RIDE') : 'HOLD W OR ↑ TO RIDE') : ''));
     nodes['race-alert'].hidden = !alert;
     if (alert) content(nodes['race-alert'],alert);
     nodes['incident-panel'].hidden = !(racing && crash);
@@ -473,6 +484,8 @@
     else if (button.dataset.tuning) game.setTuning(button.dataset.tuning);
   }));
   nodes['dynamic-weather-btn']?.addEventListener('click',() => game.setDynamicWeather(!state.dynamicWeather));
+  nodes['takedowns-btn']?.addEventListener('click',() => game.setTakedowns(!state.takedowns));
+  nodes['traffic-btn']?.addEventListener('click',() => game.setTraffic(!state.trafficEnabled));
   nodes['champ-btn']?.addEventListener('click',() => {
     if (state.championship?.active) game.resetChampionship();
     else game.startChampionship();

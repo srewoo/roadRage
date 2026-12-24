@@ -94,7 +94,7 @@ window.ApexRace = (() => {
     function advanceRider(driver, traffic, world, rain, startTime, dt) {
       const { bike, spec } = driver;
       const old = bike.distance, v = bike.speed / 3.6;
-      if (bike.finishTime != null || bike.eliminated) {
+      if (bike.finishTime != null || (bike.eliminated && !bike.crash)) {
         bike.speed = Math.max(0, bike.speed - 7.5 * dt);
         bike.distance += (bike.speed / 3.6 + v) * dt * .5;
         bike.leanAngle *= Math.exp(-2 * dt);

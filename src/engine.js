@@ -35,6 +35,8 @@
   const DYNAMIC_WEATHER_KEY = 'roadRage.weather.dynamic.v1';
   const CONTROLS_KEY = 'roadRage.controls.v1';
   const CHAMPIONSHIP_KEY = 'roadRage.championship.v1';
+  const TAKEDOWNS_KEY = 'roadRage.takedowns.v1';
+  const TRAFFIC_KEY = 'roadRage.traffic.v1';
   const GAME_MODES = ['standard', 'knockout', 'checkpoint', 'clean', 'sector'];
   const AI_LEVELS = ['rookie', 'club', 'pro'];
   const TUNING_IDS = ['balanced', 'topSpeed', 'agile'];
@@ -91,7 +93,7 @@
   let course = 'coast', race = null, collisions = null;
   let sound = true;
   let camera = 'cockpit', gearbox = 'auto';
-  let gameMode = 'standard', aiDifficulty = 'club', tuning = 'balanced', dynamicWeather = false;
+  let gameMode = 'standard', aiDifficulty = 'club', tuning = 'balanced', dynamicWeather = false, takedowns = false, trafficEnabled = false, traffic = null;
   let controlPrefs = { deadzone: 0.12, sensitivity: 1.0, shiftUp: 'KeyE', shiftDown: 'KeyQ', cameraKey: 'KeyC' };
   let championship = { active: false, stage: 0, points: 0, totalTime: 0, results: [] };
   let menuOpen = false;
@@ -115,6 +117,8 @@
     const savedTuning = migrateGet(TUNING_KEY);
     if (TUNING_IDS.includes(savedTuning)) tuning = savedTuning;
     dynamicWeather = migrateGet(DYNAMIC_WEATHER_KEY) === 'on';
+    takedowns = migrateGet(TAKEDOWNS_KEY) === 'on';
+    trafficEnabled = migrateGet(TRAFFIC_KEY) === 'on';
     const savedControls = JSON.parse(migrateGet(CONTROLS_KEY) || 'null');
     if (savedControls && typeof savedControls === 'object') {
       if (Number.isFinite(savedControls.deadzone)) controlPrefs.deadzone = limit(savedControls.deadzone, 0.04, 0.35);
@@ -154,6 +158,8 @@
     const length = gameMode === 'sector' ? Math.round(baseLength / 3) : baseLength;
     collisions=window.ApexCollision.create();
     race = course === 'coast' || course === 'london' ? window.ApexRace.create(length, collisions, aiDifficulty) : null;
+    traffic = trafficEnabled && window.ApexTraffic ? window.ApexTraffic.create(length) : null;
+    if (trafficEnabled) window.ApexTraffic?.requestArt?.();
     const initialCheckpoint = gameMode === 'checkpoint' ? (course === 'sierra' ? 36 : 40) : null;
     return {
       mode: 'ready', countdown: 3, speed: 0, gear: 1, distance: 0,
@@ -164,6 +170,8 @@
       gameMode, aiDifficulty, tuning, dynamicWeather,
       controls: { ...controlPrefs }, championship: { ...championship, results: championship.results.slice() },
       checkpointTime: initialCheckpoint, drafting: 0, perfectStart: false,
+      takedowns, takedownCount: 0, takedownNotice: null, batSwing: null,
+      trafficEnabled, traffic: traffic?.vehicles ?? [],
       eliminated: false, timedOut: false, eliminatedEvent: null, cleanSuccess: false, lastSplitDelta: null,
       motorcycle: {...motorcycle}, redline: profile.redline, idleRpm: profile.idleRpm,
       wetness: !dynamicWeather && weather === 'rain' ? (window.ApexWorld?.surfaceWetness?.(0, 0.40) ?? 0.5) : 0,
@@ -184,7 +192,7 @@
   let canvas, ctx, width = 0, height = 0, pixelRatio = 1;
   let audioContext, motor;
   let springVelocity = 0, blip = 0, lastImpactSound = 0;
-  let launchBonusTimer = 0, shiftLightGear = 0;
+  let launchBonusTimer = 0, shiftLightGear = 0, batCooldown = 0;
   const pad = { id: '', armed: false, steer: 0, gas: 0, brake: 0, up: false, down: false };
   let rollRate = 0, shiftRemaining = 0, shiftDuration = 0.19, shiftLock = 0;
 
@@ -459,7 +467,7 @@
   function resetRun() {
     clearInputs();
     state = newRun();
-    rollRate = shiftRemaining = shiftLock = springVelocity = blip = lastImpactSound = launchBonusTimer = shiftLightGear = 0;
+    rollRate = shiftRemaining = shiftLock = springVelocity = blip = lastImpactSound = launchBonusTimer = shiftLightGear = batCooldown = 0;
     blockedKeys.clear();
     countdownRemaining = 3;
     lastSplitTime = 0;
@@ -543,6 +551,63 @@
     dynamicWeather = next;
     try { storage.setItem(DYNAMIC_WEATHER_KEY, dynamicWeather ? 'on' : 'off'); } catch {}
     return returnToGrid();
+  }
+
+  function setTraffic(enabled) {
+    if (!['ready', 'finished'].includes(state.mode)) return false;
+    const next = Boolean(enabled);
+    if (trafficEnabled === next) return true;
+    trafficEnabled = next;
+    try { storage.setItem(TRAFFIC_KEY, trafficEnabled ? 'on' : 'off'); } catch {}
+    return returnToGrid();
+  }
+
+  function setTakedowns(enabled) {
+    if (!['ready', 'finished'].includes(state.mode)) return false;
+    const next = Boolean(enabled);
+    if (takedowns === next) return true;
+    takedowns = next;
+    try { storage.setItem(TAKEDOWNS_KEY, takedowns ? 'on' : 'off'); } catch {}
+    return returnToGrid();
+  }
+
+  function swingBat(preferredSide = 0) {
+    if (!takedowns || !race || menuOpen || state.mode !== 'racing' || state.crash || batCooldown > 0) return false;
+    batCooldown = 0.55;
+    let target = null, bestRange = Infinity;
+    for (const rival of state.rivals) {
+      if (rival.eliminated || rival.finishTime != null || rival.crash) continue;
+      const dz = rival.distance - state.distance;
+      const dx = rival.lateral - state.lateral;
+      if (dz >= -2.5 && dz <= 6.2 && Math.abs(dx) <= 0.92) {
+        const range = Math.hypot(dz, dx * 4.65);
+        if (range < bestRange) { bestRange = range; target = rival; }
+      }
+    }
+    const side = target ? (target.lateral >= state.lateral ? 1 : -1)
+      : (preferredSide || (active('left') ? -1 : 1));
+    state.batSwing = { side, age: 0, duration: 0.48, hit: Boolean(target) };
+    if (target) {
+      const targetVz = Math.max(8, target.speed / 3.6 * 0.92);
+      const knockVx = side * 6.4;
+      if (collisions?.knockout) {
+        collisions.knockout(target, side, knockVx, targetVz);
+      } else {
+        target.eliminated = true;
+        target.crashCount = (target.crashCount || 0) + 1;
+        target.crash = { phase: 'fall', age: 0, side, roll: 0, progress: 0, recoveryLeft: 0 };
+        target.lateralVelocity = knockVx;
+      }
+      state.takedownCount = (state.takedownCount || 0) + 1;
+      state.takedownNotice = { name: target.name, until: state.time + 2.4 };
+      playImpact({ type: 'rail', side, severity: 1 });
+      vibrate([30, 20, 90]);
+    } else {
+      beep(310, 0.08);
+    }
+    publish();
+    queueFrame();
+    return Boolean(target);
   }
 
   function setControls(patch) {
@@ -775,6 +840,7 @@
     state.time+=dt;
     if(race) state.racePosition=race.advance(state,start,dt,world);
     else collisions.resolve([state],[start],dt,world,state.length);
+    if(traffic) traffic.advance(state,dt,world,collisions);
     if(!wasDown && state.crash) { resetTouchInput('crash'); vibrate([40, 30, 80]); }
     state.offroad=Math.abs(state.lateral)>1;
     state.shelter=limit(world?.shelterAt?.(state.distance)??0,0,1);
@@ -966,6 +1032,11 @@
       }
     }
     // Small physics steps keep cornering and split times consistent across refresh rates.
+    if (batCooldown > 0) batCooldown = Math.max(0, batCooldown - dt);
+    if (state.batSwing) {
+      state.batSwing.age += dt;
+      if (state.batSwing.age >= state.batSwing.duration) state.batSwing = null;
+    }
     while (state.mode === 'racing' && dt > 0.0000001) {
       const step = Math.min(dt, 1 / 60);
       ride(step);
@@ -979,9 +1050,220 @@
     ctx.save();
     window.ApexWorld?.draw(ctx, width, height, state);
     ctx.restore();
+    if (state.trafficEnabled) {
+      ctx.save();
+      window.ApexTraffic?.draw?.(ctx, width, height, state);
+      ctx.restore();
+    }
     ctx.save();
     window.ApexBike?.draw(ctx, width, height, state);
     ctx.restore();
+    if (state.batSwing) {
+      ctx.save();
+      const sw = state.batSwing;
+      const p = Math.min(1, sw.age / sw.duration);
+      const side = sw.side;
+      const cockpit = state.camera === 'cockpit';
+      const smooth = t => t * t * (3 - 2 * t);
+      const lerp = (a, b, t) => a + (b - a) * t;
+      const size = Math.min(width, height);
+      const leanRad = (state.leanAngle || 0) * Math.PI / 180;
+
+      // Exact rider-relative proportions (the chase-view rider is ~24% of screen height)
+      const cx = width * 0.5;
+      const shoulderX = cx + side * size * (cockpit ? 0.24 : 0.056) + leanRad * size * (cockpit ? 0.04 : 0.03);
+      const shoulderY = height * (cockpit ? 0.99 : 0.562);
+      const gripX = cx + side * size * (cockpit ? 0.34 : 0.088);
+      const gripY = height * (cockpit ? 0.86 : 0.625);
+
+      const upperLen = size * (cockpit ? 0.14 : 0.058);
+      const foreLen = size * (cockpit ? 0.13 : 0.055);
+      const batLen = size * (cockpit ? 0.31 : 0.118);
+
+      // Joint angles (2-bone arm IK-style feel: upper arm + forearm + bat)
+      const restU = side > 0 ? Math.PI * 0.34 : Math.PI * 0.66;
+      const restF = side > 0 ? Math.PI * 0.22 : Math.PI * 0.78;
+      const restB = restF - side * 0.2;
+
+      const liftU = side > 0 ? -Math.PI * 0.28 : -Math.PI * 0.72;
+      const liftF = side > 0 ? -Math.PI * 0.58 : -Math.PI * 0.42;
+      const liftB = side > 0 ? -Math.PI * 0.78 : -Math.PI * 0.22;
+
+      const hitU = side > 0 ? Math.PI * 0.04 : Math.PI * 0.96;
+      const hitF = side > 0 ? -Math.PI * 0.05 : Math.PI * 1.05;
+      const hitB = side > 0 ? -Math.PI * 0.10 : Math.PI * 1.10;
+
+      const followU = side > 0 ? Math.PI * 0.14 : Math.PI * 0.86;
+      const followF = side > 0 ? Math.PI * 0.18 : Math.PI * 0.82;
+      const followB = side > 0 ? Math.PI * 0.28 : Math.PI * 0.72;
+
+      let uA, fA, bA, batAlpha = 1, smear = 0;
+      if (p < 0.22) {
+        const t = smooth(p / 0.22);
+        uA = lerp(restU, liftU, t);
+        fA = lerp(restF, liftF, t);
+        bA = lerp(restB, liftB, t);
+        batAlpha = Math.min(1, t * 1.4);
+      } else if (p < 0.48) {
+        const raw = (p - 0.22) / 0.26;
+        const t = 1 - Math.pow(1 - raw, 3);
+        uA = lerp(liftU, hitU, t);
+        fA = lerp(liftF, hitF, t);
+        bA = lerp(liftB, hitB, t);
+        smear = Math.sin(raw * Math.PI);
+      } else if (p < 0.68) {
+        const t = smooth((p - 0.48) / 0.20);
+        uA = lerp(hitU, followU, t);
+        fA = lerp(hitF, followF, t);
+        bA = lerp(hitB, followB, t);
+        smear = 0.25 * (1 - t);
+      } else {
+        const t = smooth((p - 0.68) / 0.32);
+        uA = lerp(followU, restU, t);
+        fA = lerp(followF, restF, t);
+        bA = lerp(followB, restB, t);
+        batAlpha = 1 - t;
+      }
+
+      const elbowX = shoulderX + Math.cos(uA) * upperLen;
+      const elbowY = shoulderY + Math.sin(uA) * upperLen;
+      const wristX = elbowX + Math.cos(fA) * foreLen;
+      const wristY = elbowY + Math.sin(fA) * foreLen;
+
+      // Subtle directional speed blur ONLY along the bat barrel during the strike
+      if (smear > 0.02 && batAlpha > 0.2) {
+        ctx.save();
+        ctx.translate(wristX, wristY);
+        const arcSpan = side * 0.45 * smear;
+        ctx.strokeStyle = sw.hit
+          ? 'rgba(255, 224, 150, ' + (0.34 * smear).toFixed(2) + ')'
+          : 'rgba(240, 244, 248, ' + (0.20 * smear).toFixed(2) + ')';
+        ctx.lineWidth = Math.max(4, batLen * 0.14);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(0, 0, batLen * 0.78, Math.min(bA, bA - arcSpan), Math.max(bA, bA - arcSpan));
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Helper for 3D-shaded leather limb segment matching the rider's suit
+      const drawLimb = (x0, y0, x1, y1, r0, r1) => {
+        const dx = x1 - x0, dy = y1 - y0;
+        const len = Math.hypot(dx, dy) || 1;
+        const nx = -dy / len, ny = dx / len;
+        const g = ctx.createLinearGradient(x0 + nx * r0, y0 + ny * r0, x0 - nx * r0, y0 - ny * r0);
+        g.addColorStop(0, '#5a6066');   // sky-lit leather edge
+        g.addColorStop(0.28, '#23262a'); // charcoal leather body
+        g.addColorStop(0.72, '#141618'); // core shadow
+        g.addColorStop(1, '#2d2f33');   // slight bounce light
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.moveTo(x0 + nx * r0, y0 + ny * r0);
+        ctx.lineTo(x1 + nx * r1, y1 + ny * r1);
+        ctx.arc(x1, y1, r1, Math.atan2(ny, nx), Math.atan2(-ny, -nx), false);
+        ctx.lineTo(x0 - nx * r0, y0 - ny * r0);
+        ctx.arc(x0, y0, r0, Math.atan2(-ny, -nx), Math.atan2(ny, nx), false);
+        ctx.closePath();
+        ctx.fill();
+        // Subtle white/silver shoulder-seam accent matching the suit photo
+        ctx.strokeStyle = 'rgba(215, 220, 224, 0.28)';
+        ctx.lineWidth = Math.max(0.8, r0 * 0.14);
+        ctx.beginPath();
+        ctx.moveTo(x0 + nx * r0 * 0.65, y0 + ny * r0 * 0.65);
+        ctx.lineTo(x1 + nx * r1 * 0.65, y1 + ny * r1 * 0.65);
+        ctx.stroke();
+      };
+
+      const rShoulder = size * (cockpit ? 0.036 : 0.0155);
+      const rElbow = size * (cockpit ? 0.028 : 0.012);
+      const rWrist = size * (cockpit ? 0.022 : 0.0095);
+
+      // Soft contact shadow under arm/bat
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.45)';
+      ctx.shadowBlur = size * 0.012;
+      ctx.shadowOffsetY = size * 0.005;
+
+      // Upper arm & forearm
+      drawLimb(shoulderX, shoulderY, elbowX, elbowY, rShoulder, rElbow);
+      drawLimb(elbowX, elbowY, wristX, wristY, rElbow * 0.96, rWrist);
+
+      // Elbow slider pad
+      ctx.fillStyle = '#2c3035';
+      ctx.beginPath();
+      ctx.arc(elbowX, elbowY, rElbow * 0.85, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Realistic ash-wood baseball bat
+      if (batAlpha > 0.04) {
+        ctx.save();
+        ctx.globalAlpha = batAlpha;
+        ctx.translate(wristX, wristY);
+        ctx.rotate(bA);
+        const bg = ctx.createLinearGradient(0, -batLen * 0.08, 0, batLen * 0.08);
+        bg.addColorStop(0, '#f0d2a2');
+        bg.addColorStop(0.28, '#cfa166');
+        bg.addColorStop(0.68, '#9d6c37');
+        bg.addColorStop(1, '#5e3b1b');
+        // Knob + black taped handle
+        ctx.fillStyle = '#1b1d1f';
+        ctx.beginPath();
+        ctx.arc(-batLen * 0.08, 0, batLen * 0.045, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#222427';
+        ctx.fillRect(-batLen * 0.07, -batLen * 0.026, batLen * 0.30, batLen * 0.052);
+        // Tapered wooden barrel
+        ctx.fillStyle = bg;
+        ctx.beginPath();
+        ctx.moveTo(batLen * 0.22, -batLen * 0.026);
+        ctx.lineTo(batLen * 0.56, -batLen * 0.048);
+        ctx.lineTo(batLen * 0.88, -batLen * 0.068);
+        ctx.quadraticCurveTo(batLen * 1.01, 0, batLen * 0.88, batLen * 0.068);
+        ctx.lineTo(batLen * 0.56, batLen * 0.048);
+        ctx.lineTo(batLen * 0.22, batLen * 0.026);
+        ctx.closePath();
+        ctx.fill();
+        // Specular wood highlight line
+        ctx.strokeStyle = 'rgba(255, 244, 220, 0.55)';
+        ctx.lineWidth = Math.max(0.8, batLen * 0.014);
+        ctx.beginPath();
+        ctx.moveTo(batLen * 0.28, -batLen * 0.022);
+        ctx.lineTo(batLen * 0.86, -batLen * 0.044);
+        ctx.stroke();
+        // Hit spark burst
+        if (sw.hit && p > 0.26 && p < 0.54) {
+          const hp = (p - 0.26) / 0.28;
+          const bx = batLen * 0.84;
+          const sg = ctx.createRadialGradient(bx, 0, 0, bx, 0, batLen * (0.28 + hp * 0.25));
+          sg.addColorStop(0, 'rgba(255, 248, 210, ' + (0.9 * (1 - hp)).toFixed(2) + ')');
+          sg.addColorStop(0.5, 'rgba(255, 190, 90, ' + (0.45 * (1 - hp)).toFixed(2) + ')');
+          sg.addColorStop(1, 'rgba(255, 160, 40, 0)');
+          ctx.fillStyle = sg;
+          ctx.beginPath();
+          ctx.arc(bx, 0, batLen * (0.28 + hp * 0.25), 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // Contoured racing glove wrapping around the bat handle
+      ctx.save();
+      ctx.translate(wristX, wristY);
+      ctx.rotate(fA);
+      ctx.fillStyle = '#181a1c';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, rWrist * 1.25, rWrist * 0.95, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Knuckle guard highlight
+      ctx.fillStyle = 'rgba(130, 138, 145, 0.55)';
+      ctx.beginPath();
+      ctx.ellipse(rWrist * 0.25, -rWrist * 0.35, rWrist * 0.55, rWrist * 0.24, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      ctx.restore();
+      ctx.restore();
+    }
     ctx.save();
     window.ApexTouch?.draw?.(ctx, width, height, state);
     ctx.restore();
@@ -1064,6 +1346,10 @@
                  (event.code === controlPrefs.shiftUp || event.code === controlPrefs.shiftDown)) {
         event.preventDefault();
         shiftGear(event.code === controlPrefs.shiftUp ? 1 : -1);
+      } else if (!event.repeat && state.mode === 'racing' && takedowns &&
+                 (event.code === 'KeyF' || event.code === 'Space')) {
+        event.preventDefault();
+        swingBat();
       } else if (!event.repeat && event.code === controlPrefs.cameraKey) {
         event.preventDefault();
         cycleCamera();
@@ -1091,7 +1377,7 @@
     return getState();
   }
 
-  window.ApexGame = { advance:advanceForHost, start, restart, togglePause, toggleSound, cycleCamera, setCourse, setWeather, setTransmission, setMotorcycle, setGameMode, setAiDifficulty, setTuning, setDynamicWeather, setControls, startChampionship, resetChampionship, shiftGear, returnToGrid, setTouch, setTouchInput, setMenuOpen, getState };
+  window.ApexGame = { advance:advanceForHost, start, restart, togglePause, toggleSound, cycleCamera, setCourse, setWeather, setTransmission, setMotorcycle, setGameMode, setAiDifficulty, setTuning, setDynamicWeather, setTakedowns, setTraffic, swingBat, setControls, startChampionship, resetChampionship, shiftGear, returnToGrid, setTouch, setTouchInput, setMenuOpen, getState };
   if (!host?.manual) {
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true });
     else init();

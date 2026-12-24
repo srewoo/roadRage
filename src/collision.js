@@ -108,6 +108,15 @@ window.ApexCollision = (() => {
       actor.pitch*=Math.exp(-7*dt);
       actor.frontLoad=.52;actor.suspension=0;actor.tcActive=false;actor.absActive=false;
       if(c.phase==='recover') {
+        if (actor.eliminated) {
+          c.roll = 1.42;
+          actor.leanAngle = c.side * c.roll * 180 / Math.PI;
+          actor.lean = c.side;
+          actor.speed = 0;
+          actor.lateralVelocity = 0;
+          data.slideZ = 0;
+          return true;
+        }
         const t=clamp(data.phaseAge/recoverySeconds,0,1);
         c.roll=1.42*(1-smooth(t));actor.leanAngle=c.side*c.roll*180/Math.PI;actor.lean=c.side*Math.min(1,c.roll/.89);c.progress=.80+.20*t;c.recoveryLeft=Math.max(0,recoverySeconds-data.phaseAge);
         actor.speed=0;actor.lateralVelocity=0;data.slideZ=0;
@@ -274,7 +283,16 @@ window.ApexCollision = (() => {
       }
       for(let i=0;i<actors.length;i++)if(actors[i].distance<length)rail(actors[i],capture(actors[i],world),0,world,length);
     }
-    return {capture,tick,moveDown,tookRecovery,resolve};
+    function knockout(actor, side, vx, vz) {
+      if (actor.crash || actor.finishTime != null) return;
+      actor.eliminated = true;
+      crash(actor, side, { x: vx, z: vz });
+      actor.lateralVelocity = vx;
+      const data = body(actor);
+      data.slideZ = vz;
+      actor.impact = { id: ++serial, age: 0, type: 'rider', side: -side, normalSpeed: 13, severity: 1, scraping: 0 };
+    }
+    return {capture,tick,moveDown,tookRecovery,resolve,knockout};
   }
   return {create};
 })();
