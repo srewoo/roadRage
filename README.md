@@ -93,7 +93,7 @@ Release the driving controls after a pause or crash recovery, then apply them ag
 
 ## Privacy
 
-All personal bests, telemetry traces, run history, garage setups, and settings are stored locally in your browser. **roadRage** does not require an account or send your ride data to any server.
+All personal bests, telemetry traces, run history, garage setups, and settings are stored locally in your browser. **roadRage** does not require an account or send your ride data to any server. See the full [privacy policy](web/privacypolicy.html).
 
 ## Development
 
