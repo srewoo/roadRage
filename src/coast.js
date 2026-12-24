@@ -151,7 +151,7 @@ window.ApexCoast=(()=>{
   }
 
   function section(d,z,h) {
-    const {point,quad,face,wall,post,flora}=h;
+    const {point,quad,face,flora}=h;
     const v=(m,u,y)=>{const p=point(m,u);p[1]=y;return p;};
     const cut=bridge(d);
     // The ocean also runs under the viaduct. UVs stay in world coordinates so

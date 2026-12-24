@@ -37,7 +37,7 @@ function setup(withTouch = false) {
   const context = vm.createContext({window, document, CustomEvent: DetailEvent,
     performance: {now: () => now}, requestAnimationFrame: fn => { nextFrame = fn; },
     localStorage: {getItem: key => key === 'roadRage.course.v1' ? 'sierra' : key === 'roadRage.weather.v3' ? 'clear' : null, setItem() {}}});
-  for (const name of ['collision', 'race', 'engine']) vm.runInContext(source(name), context, {filename: name + '.js'});
+  for (const name of ['collision', 'race', 'gamepad', 'engine']) vm.runInContext(source(name), context, {filename: name + '.js'});
   if (withTouch) vm.runInContext(source('touch'), context, {filename: 'touch.js'});
   const game = window.ApexGame;
   function tick(seconds) {

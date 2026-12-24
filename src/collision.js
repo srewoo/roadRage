@@ -92,7 +92,7 @@ window.ApexCollision = (() => {
       actor.braking=false;
     }
     function impact(actor,type,side,normalSpeed,hard) {
-      const data=body(actor);
+      body(actor);
       const severity=clamp((normalSpeed-.5)/(type==='rail'?14:17),0,1);
       actor.impact={id:++serial,age:0,type,side,normalSpeed,severity,scraping:0};
       if(hard)crash(actor,type==='rail'?-side:side,{x:actor.lateralVelocity,z:actor.speed/3.6});

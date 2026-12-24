@@ -1,0 +1,23 @@
+{
+  "name": "roadrage",
+  "version": "1.0.0",
+  "description": "Motorcycle racing in the browser, packaged as a Chrome extension.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "build:extension": "node build.mjs && node build-extension.mjs",
+    "lint": "eslint .",
+    "test": "node --test \"tests/*.cjs\"",
+    "check": "npm run lint && npm run build && npm test"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1"
+  }
+}

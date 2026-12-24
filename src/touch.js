@@ -148,7 +148,7 @@ window.ApexTouch = (() => {
       if (!contacts.has(event.pointerId) || destroyed) return;
       event.preventDefault();
       contacts.delete(event.pointerId);
-      try { if (surface.hasPointerCapture?.(event.pointerId)) surface.releasePointerCapture(event.pointerId); } catch {}
+      try { if (surface.hasPointerCapture?.(event.pointerId)) surface.releasePointerCapture(event.pointerId); } catch { /* The browser already released this pointer. */ }
       if (!contacts.size) { primary = null; blocked = false; reason = ''; }
       apply();
     }
@@ -231,7 +231,7 @@ window.ApexTouch = (() => {
         destroyed = true;
         listeners.forEach(remove => remove());
         observer?.disconnect();
-        for (const id of contacts.keys()) { try { surface.releasePointerCapture(id); } catch {} }
+        for (const id of contacts.keys()) { try { surface.releasePointerCapture(id); } catch { /* The browser already released this pointer. */ } }
         contacts.clear(); primary = null; blocked = false;
         surface.style.touchAction = originalTouchAction;
         surface.style.userSelect = originalSelect;

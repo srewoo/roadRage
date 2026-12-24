@@ -11,6 +11,14 @@
   const now = () => host?.now ? host.now() : performance.now();
   const emit = (name, detail) => host ? host.emit?.(name, detail) :
     window.dispatchEvent(new CustomEvent(name, {detail}));
+  // Storage and device failures never stop a ride, but they are reported once
+  // so a lost save or a silent controller can be diagnosed.
+  const report = window.ApexLog?.warn || ((scope, error) => {
+    if (typeof console !== 'undefined') console.warn('[roadRage] ' + scope, error);
+  });
+  function save(key, value) {
+    try { storage.setItem(key, value); } catch (error) { report('storage write ' + key, error); }
+  }
 
   const LENGTHS = { coast: 4800, sierra: 4000, london: 6000 };
   const REDLINE = 14100;
@@ -45,13 +53,21 @@
     ArrowUp: 'throttle', KeyW: 'throttle', ArrowDown: 'brake', KeyS: 'brake'
   };
   const CHAMP_POINTS = [0, 10, 6, 4, 2];
+  // Bat takedowns. Distances are metres from the player's bike: an arm and a
+  // bat reach a rider alongside, not one a bike length up the road. `aim` is
+  // the wider box used only to choose which side to swing.
+  const BAT = {
+    duration: 0.48, contact: 0.17, cooldown: 0.6, minSpeed: 25, inline: 0.45,
+    reach: { ahead: 2.8, behind: 1.8, side: 2.4 },
+    aim: { ahead: 7, behind: 3, side: 3.6 }
+  };
   function migrateGet(k) {
     const val = storage.getItem(k);
     if (val != null) return val;
     if (k.startsWith('roadRage.')) {
       const legacy = storage.getItem('apex-run.' + k.slice('roadRage.'.length));
       if (legacy != null) {
-        try { storage.setItem(k, legacy); } catch {}
+        save(k, legacy);
         return legacy;
       }
     }
@@ -92,16 +108,16 @@
   const weatherByCourse = { sierra: 'rain', coast: 'clear', london: 'clear' };
   let course = 'coast', race = null, collisions = null;
   let sound = true;
-  let camera = 'cockpit', gearbox = 'auto';
+  let camera = 'chase', gearbox = 'auto';
   let gameMode = 'standard', aiDifficulty = 'club', tuning = 'balanced', dynamicWeather = false, takedowns = false, trafficEnabled = false, traffic = null;
   let controlPrefs = { deadzone: 0.12, sensitivity: 1.0, shiftUp: 'KeyE', shiftDown: 'KeyQ', cameraKey: 'KeyC' };
   let championship = { active: false, stage: 0, points: 0, totalTime: 0, results: [] };
   let menuOpen = false;
   let motorcycle = motorcycles.defaultConfig();
-  try { motorcycle = motorcycles.normalize(JSON.parse(migrateGet(MOTORCYCLE_KEY))); } catch {}
+  try { motorcycle = motorcycles.normalize(JSON.parse(migrateGet(MOTORCYCLE_KEY))); } catch (error) { report('saved motorcycle', error); }
   let profile = motorcycles.tunePhysics ? motorcycles.tunePhysics(motorcycles.getModel(motorcycle.model).physics, tuning) : motorcycles.getModel(motorcycle.model).physics;
   try {
-    camera = migrateGet(CAMERA_KEY) === 'chase' ? 'chase' : 'cockpit';
+    camera = migrateGet(CAMERA_KEY) === 'cockpit' ? 'cockpit' : 'chase';
     const savedCourse = migrateGet(COURSE_KEY);
     if (Object.hasOwn(LENGTHS,savedCourse)) course = savedCourse;
     for (const route of Object.keys(LENGTHS)) {
@@ -131,7 +147,10 @@
     if (savedChamp && typeof savedChamp === 'object' && Array.isArray(savedChamp.results)) {
       championship = savedChamp;
     }
-  } catch { /* Racing also works without browser storage. */ }
+  } catch (error) {
+    // Racing also works without browser storage.
+    report('saved preferences', error);
+  }
   let weather = weatherByCourse[course];
   window.ApexWorld?.selectCourse?.(course);
   for (const model of motorcycles.models) {
@@ -145,7 +164,10 @@
               saved.splits.every(value => Number.isFinite(value) && value > 0)) {
             records[model.id][route][condition] = saved;
           }
-        } catch { /* Other course records still load if one is unavailable. */ }
+        } catch (error) {
+          // Other course records still load if one is unavailable.
+          report('saved record ' + key, error);
+        }
       }
     }
   }
@@ -190,14 +212,13 @@
   let scheduled = false;
   let lastUpdate = -Infinity;
   let canvas, ctx, width = 0, height = 0, pixelRatio = 1;
-  let audioContext, motor;
-  let springVelocity = 0, blip = 0, lastImpactSound = 0;
+  let springVelocity = 0, blip = 0;
   let launchBonusTimer = 0, shiftLightGear = 0, batCooldown = 0;
   const pad = { id: '', armed: false, steer: 0, gas: 0, brake: 0, up: false, down: false };
   let rollRate = 0, shiftRemaining = 0, shiftDuration = 0.19, shiftLock = 0;
 
   function vibrate(pattern) {
-    try { if (!host?.manual && typeof navigator?.vibrate === 'function') navigator.vibrate(pattern); } catch {}
+    try { if (!host?.manual && typeof navigator?.vibrate === 'function') navigator.vibrate(pattern); } catch { /* Haptics are optional; a refusal changes nothing in the ride. */ }
   }
 
   function getState() {
@@ -211,226 +232,22 @@
     emit('apex:update', getState());
   }
 
-  // Fourier series for a repeating 720° four-stroke cycle. Uneven crossplane
-  // firing intervals (270/180/90/180°) give the exhaust a pulsing low register.
-  function firingWave(intake, rideProfile = baseProfile) {
-    const count = 64;
-    const real = new Float32Array(count), imag = new Float32Array(count);
-    const firing = rideProfile.firing.map(angle => angle / 720);
-    for (let n = 1; n < count; n++) {
-      const slope = intake ? 0.82 : 0.58;
-      const decay = Math.exp(-n / (intake ? 16 : 34)) / Math.pow(n, slope);
-      firing.forEach((phase, i) => {
-        const weight = (intake ? [0.8, 1, 0.86, 0.93] : [1, 0.91, 0.95, 0.86])[i];
-        real[n] += weight * decay * Math.cos(n * phase * Math.PI * 2);
-        imag[n] -= weight * decay * Math.sin(n * phase * Math.PI * 2);
-      });
-    }
-    return audioContext.createPeriodicWave(real, imag);
-  }
-
-  function buildMotor() {
-    const ac = audioContext;
-    const gain = () => { const g = ac.createGain(); g.gain.value = 0; return g; };
-    const filter = (type, frequency, q) => {
-      const f = ac.createBiquadFilter();
-      f.type = type; f.frequency.value = frequency; f.Q.value = q;
-      return f;
-    };
-    const master = gain();
-    master.connect(ac.destination);
-    const waves = Object.fromEntries(motorcycles.models.map(model => [model.id, [firingWave(false,model.physics),firingWave(true,model.physics)]]));
-    function voice(intake) {
-      const osc = ac.createOscillator();
-      osc.setPeriodicWave(waves[motorcycle.model][Number(intake)]);
-      const tone = filter(intake ? 'bandpass' : 'lowpass', intake ? 870 : 1500, intake ? 0.85 : 0.55);
-      const level = gain();
-      osc.connect(tone); tone.connect(level); level.connect(master); osc.start();
-      return { osc, tone, level };
-    }
-    const exhaust = voice(false), intake = voice(true);
-    const length = ac.sampleRate * 2;
-    const noiseBuffer = ac.createBuffer(1, length, ac.sampleRate);
-    const data = noiseBuffer.getChannelData(0);
-    for (let i = 0; i < length; i++) data[i] = Math.random() * 2 - 1;
-    const noise = ac.createBufferSource();
-    noise.buffer = noiseBuffer;
-    noise.loop = true;
-    const wind = filter('lowpass', 550, 0.45), windLevel = gain();
-    const road = filter('bandpass', 170, 0.78), roadLevel = gain();
-    noise.connect(wind); wind.connect(windLevel); windLevel.connect(master);
-    noise.connect(road); road.connect(roadLevel); roadLevel.connect(master);
-    const impactFilter=filter('bandpass',900,1.2),impactLevel=gain(),impactPan=ac.createStereoPanner?.();
-    noise.connect(impactFilter);impactFilter.connect(impactLevel);
-    if(impactPan){impactLevel.connect(impactPan);impactPan.connect(master);}else impactLevel.connect(master);
-    noise.start();
-    // Irregular damped droplets on the visor/tank. A separate buffer keeps
-    // individual ticks audible against the continuous wet tyre spray.
-    const drops = ac.createBuffer(1, length, ac.sampleRate);
-    const dropsData = drops.getChannelData(0);
-    for (let i = 0; i < 440; i++) {
-      const start = Math.floor(Math.random() * length);
-      const span = 0.002 + Math.random() * 0.012;
-      const freq = 720 + Math.random() * 3100;
-      const force = 0.05 + Math.pow(Math.random(), 3) * 0.41;
-      for (let j = 0; j < span * ac.sampleRate; j++) {
-        const t = j / ac.sampleRate;
-        dropsData[(start + j) % length] += force * Math.exp(-5 * t / span) *
-          (Math.sin(2 * Math.PI * freq * t) + (Math.random() - 0.5) * 0.64);
-      }
-    }
-    const rain = ac.createBufferSource(), rainLevel = gain();
-    rain.buffer = drops; rain.loop = true;
-    rain.connect(rainLevel); rainLevel.connect(master); rain.start();
-    // The concrete roof and back wall return early reflections. The open
-    // side limits the decay. Only the engine and road feed this acoustic space.
-    const shedSend = gain(), shedReturn = gain();
-    exhaust.level.connect(shedSend); intake.level.connect(shedSend); roadLevel.connect(shedSend);
-    const reflected = filter('lowpass', 3100, 0.5);
-    shedSend.connect(reflected);
-    for (const [seconds, strength] of [[0.019, 0.47], [0.041, 0.29], [0.078, 0.19]]) {
-      const delay = ac.createDelay(0.12), reflection = gain();
-      delay.delayTime.value = seconds;
-      reflection.gain.value = strength;
-      reflected.connect(delay); delay.connect(reflection); reflection.connect(shedReturn);
-      if (seconds > 0.07) {
-        const feedback = gain();
-        feedback.gain.value = 0.27;
-        reflection.connect(feedback); feedback.connect(delay);
-      }
-    }
-    shedReturn.connect(master);
-    const packWave = firingWave(false);
-    const pack = [0, 1, 2].map(i => {
-      const osc = ac.createOscillator(), volume = gain();
-      const tone = filter('lowpass', 1200 + i * 160, 0.6);
-      const stereo = ac.createStereoPanner?.();
-      osc.setPeriodicWave(packWave);
-      osc.connect(tone); tone.connect(volume);
-      if (stereo) { volume.connect(stereo); stereo.connect(master); }
-      else volume.connect(master);
-      osc.start();
-      return { osc, tone, volume, stereo };
-    });
-    return { waves,model:motorcycle.model,impactFilter,impactLevel,impactPan,pack, shedSend, shedReturn, rainLevel, master, exhaust, intake, wind, windLevel, road, roadLevel };
-  }
-
-  function unlockAudio() {
-    if (!sound || host?.manual) return;
-    try {
-      if (!audioContext) {
-        const Audio = window.AudioContext || window.webkitAudioContext;
-        if (!Audio) return;
-        audioContext = new Audio();
-        motor = buildMotor();
-      }
-      if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
-    } catch { /* An unavailable audio device never interrupts a race. */ }
-  }
-
-  function beep(pitch, duration = 0.10) {
-    if (!sound || !audioContext || audioContext.state !== 'running') return;
-    const oscillator = audioContext.createOscillator();
-    const envelope = audioContext.createGain();
-    const t = audioContext.currentTime;
-    oscillator.type = 'sine';
-    oscillator.frequency.value = pitch;
-    envelope.gain.setValueAtTime(0.001, t);
-    envelope.gain.exponentialRampToValueAtTime(0.085, t + 0.01);
-    envelope.gain.exponentialRampToValueAtTime(0.001, t + duration);
-    oscillator.connect(envelope);
-    envelope.connect(audioContext.destination);
-    oscillator.onended = () => { oscillator.disconnect(); envelope.disconnect(); };
-    oscillator.start(t);
-    oscillator.stop(t + duration + 0.01);
-  }
-
-  function playImpact(hit) {
-    if (!sound || !motor || audioContext.state !== 'running') return;
-    const source=audioContext.createOscillator(),gain=audioContext.createGain();
-    const t=audioContext.currentTime,metal=hit.type==='rail',force=hit.severity;
-    source.type=metal?'triangle':'sine';
-    source.frequency.setValueAtTime((metal?210:112)+force*110,t);
-    source.frequency.exponentialRampToValueAtTime(metal?48:34,t+.15);
-    gain.gain.setValueAtTime(.001,t);
-    gain.gain.exponentialRampToValueAtTime(.18+force*.48,t+.004);
-    gain.gain.exponentialRampToValueAtTime(.001,t+.24);
-    source.connect(gain);
-    gain.connect(motor.impactPan||motor.master);
-    motor.impactPan?.pan.setTargetAtTime(hit.side*.74,t,.015);
-    motor.impactFilter.frequency.setValueAtTime(metal?2200:430,t);
-    motor.impactLevel.gain.cancelScheduledValues(t);
-    motor.impactLevel.gain.setValueAtTime(.02,t);
-    motor.impactLevel.gain.linearRampToValueAtTime((metal?.20:.13)+force*.36,t+.006);
-    motor.impactLevel.gain.exponentialRampToValueAtTime(.001,t+(metal?.26:.12));
-    source.onended=()=>{source.disconnect();gain.disconnect();};
-    source.start(t);source.stop(t+.25);
-  }
+  // Sound is a browser concern. Native hosts and bare fixtures run silent, so
+  // the simulation reads nothing back from it.
+  const silent = {unlock() {}, beep() {}, playImpact() {}, update() {}, reset() {}};
+  const audio = (!host?.manual && window.ApexEngineAudio?.create({
+    live: {get sound() { return sound; }, get state() { return state; }, get profile() { return profile; },
+      get blip() { return blip; }, get model() { return motorcycle.model; }},
+    motorcycles, baseProfile, gearing, redline: REDLINE, report
+  })) || silent;
+  const unlockAudio = () => audio.unlock(), updateMotor = () => audio.update();
+  const beep = (pitch, duration) => audio.beep(pitch, duration);
+  const playImpact = hit => audio.playImpact(hit);
 
   function active(action) {
     if (touch.has(action)) return true;
     for (const key of keyboard) if (keyActions[key] === action) return true;
     return false;
-  }
-
-  function updateMotor() {
-    if (!motor) return;
-    const t = audioContext.currentTime;
-    if (motor.model !== state.motorcycle.model) {
-      motor.model = state.motorcycle.model;
-      motor.exhaust.osc.setPeriodicWave(motor.waves[motor.model][0]);
-      motor.intake.osc.setPeriodicWave(motor.waves[motor.model][1]);
-    }
-    const updating = sound && (state.mode === 'racing' || state.mode === 'countdown');
-    const set = (param, value, smooth = 0.04) => param.setTargetAtTime(value, t, smooth);
-    set(motor.master.gain, updating ? 0.49 : 0);
-    const shelter = state.shelter;
-    set(motor.shedSend.gain, updating ? shelter : 0, 0.045);
-    set(motor.shedReturn.gain, updating ? 0.67 : 0, 0.035);
-    if (!updating) {motor.impactLevel.gain.cancelScheduledValues(t);set(motor.impactLevel.gain,0,.015);return;}
-    if(state.impact && state.impact.id!==lastImpactSound){
-      lastImpactSound=state.impact.id;
-      if(state.impact.age<.18)playImpact(state.impact);
-    }
-    const shaft = state.rpm / 120;
-    const rev = state.rpm / profile.redline;
-    const speed = limit(state.speed / 250, 0, 1);
-    const tcCut = state.tcActive ? 0.7 + 0.25 * Math.sin(state.time * 91) : 1;
-    const load = state.crash?0:Math.max(state.throttle * (1 - Math.sin(Math.PI * state.shift) * 0.95) * tcCut, blip * 0.52);
-    const cockpit = state.camera === 'cockpit';
-    set(motor.exhaust.osc.frequency, shaft, 0.022);
-    set(motor.intake.osc.frequency, shaft, 0.025);
-    set(motor.exhaust.tone.frequency, (360 + 980 * rev + load * 1450) * profile.exhaustTone);
-    set(motor.intake.tone.frequency, (540 + 1610 * rev) * profile.intakeTone);
-    set(motor.exhaust.level.gain, (state.crash?.phase==='recover'?.13:cockpit ? 0.31 : 0.38) * (0.47 + 0.53 * load) * profile.exhaustGain);
-    set(motor.intake.level.gain, (cockpit ? 0.33 : 0.22) * (0.28 + load * 0.72) * profile.intakeGain);
-    const rain = state.weather === 'rain';
-    set(motor.rainLevel.gain, rain ? (cockpit ? 0.24 : 0.14) * (1 - speed * 0.35) * (1 - 0.89 * shelter) : 0);
-    set(motor.wind.frequency, 360 + 1700 * speed + (rain ? 170 : 0));
-    set(motor.windLevel.gain, (cockpit ? 0.21 : 0.12) * speed * speed * (1 - 0.68 * shelter), 0.12);
-    const scraping=state.barrierContact && state.impact?.type==='rail';
-    const sliding=state.crash && state.crash.phase!=='recover';
-    const roadTone=scraping?1650:sliding?480:(state.offroad?530:165+state.wetness*1330);
-    set(motor.road.frequency, roadTone + 190 * speed);
-    set(motor.roadLevel.gain, (scraping ? 0.57 : sliding ? .47 : state.offroad ? 0.42 : 0.11 + state.wetness * 0.31) * Math.sqrt(speed) +
-      (state.braking ? Math.max(0, state.gripUsage - 0.8) * 0.16 : 0));
-    motor.pack.forEach((voice, i) => {
-      const rival = state.rivals[i];
-      const gap = rival ? rival.distance - state.distance : Infinity;
-      const proximity = Math.max(0, 1 - Math.abs(gap) / 85);
-      set(voice.volume.gain, .19 * proximity * proximity, .075);
-      if (!proximity) return;
-      const across = (rival.lateral - state.lateral) * (window.ApexWorld?.roadHalf || 4.65);
-      const range = Math.hypot(gap, across, 1.7);
-      const radialSpeed = (rival.speed - state.speed) * gap / (3.6 * range);
-      const doppler = 343 / (343 + radialSpeed);
-      let gear = 0;
-      while (gear < gearing.length - 1 && rival.speed > gearing[gear] * .925) gear++;
-      const rpm = Math.max(1500 + Math.min(1, rival.speed / 15) * 2800, rival.speed / gearing[gear] * REDLINE);
-      set(voice.osc.frequency, rpm / 120 * doppler * (0.98 + i * .022), .05);
-      set(voice.tone.frequency, 480 + proximity * (rival.braking ? 880 : 1850));
-      if (voice.stereo) set(voice.stereo.pan, across / range, .06);
-    });
   }
 
   function resetTouchInput(reason) {
@@ -467,7 +284,8 @@
   function resetRun() {
     clearInputs();
     state = newRun();
-    rollRate = shiftRemaining = shiftLock = springVelocity = blip = lastImpactSound = launchBonusTimer = shiftLightGear = batCooldown = 0;
+    rollRate = shiftRemaining = shiftLock = springVelocity = blip = launchBonusTimer = shiftLightGear = batCooldown = 0;
+    audio.reset();
     blockedKeys.clear();
     countdownRemaining = 3;
     lastSplitTime = 0;
@@ -490,7 +308,7 @@
     course = route;
     weather = weatherByCourse[route];
     window.ApexWorld?.selectCourse?.(route);
-    try { storage.setItem(COURSE_KEY, route); } catch {}
+    save(COURSE_KEY, route);
     return returnToGrid();
   }
 
@@ -499,7 +317,7 @@
     if (weather === condition) return true;
     weather = condition;
     weatherByCourse[course] = condition;
-    try { storage.setItem(WEATHER_KEYS[course], condition); } catch {}
+    save(WEATHER_KEYS[course], condition);
     return returnToGrid();
   }
 
@@ -507,7 +325,7 @@
     if (!['ready', 'finished'].includes(state.mode) || !['auto', 'manual'].includes(mode)) return false;
     if (gearbox === mode) return true;
     gearbox = mode;
-    try { storage.setItem(TRANSMISSION_KEY, mode); } catch {}
+    save(TRANSMISSION_KEY, mode);
     return returnToGrid();
   }
 
@@ -516,7 +334,7 @@
     const next = motorcycles.normalize({...motorcycle,...patch});
     if (motorcycles.key(next) === motorcycles.key(motorcycle)) return true;
     motorcycle = next;
-    try { storage.setItem(MOTORCYCLE_KEY,JSON.stringify(motorcycle)); } catch {}
+    save(MOTORCYCLE_KEY,JSON.stringify(motorcycle));
     return returnToGrid();
   }
 
@@ -524,7 +342,7 @@
     if (!['ready', 'finished'].includes(state.mode) || !GAME_MODES.includes(nextMode)) return false;
     if (gameMode === nextMode) return true;
     gameMode = nextMode;
-    try { storage.setItem(MODE_KEY, gameMode); } catch {}
+    save(MODE_KEY, gameMode);
     return returnToGrid();
   }
 
@@ -532,7 +350,7 @@
     if (!['ready', 'finished'].includes(state.mode) || !AI_LEVELS.includes(level)) return false;
     if (aiDifficulty === level) return true;
     aiDifficulty = level;
-    try { storage.setItem(AI_KEY, aiDifficulty); } catch {}
+    save(AI_KEY, aiDifficulty);
     return returnToGrid();
   }
 
@@ -540,7 +358,7 @@
     if (!['ready', 'finished'].includes(state.mode) || !TUNING_IDS.includes(id)) return false;
     if (tuning === id) return true;
     tuning = id;
-    try { storage.setItem(TUNING_KEY, tuning); } catch {}
+    save(TUNING_KEY, tuning);
     return returnToGrid();
   }
 
@@ -549,7 +367,7 @@
     const next = Boolean(enabled);
     if (dynamicWeather === next) return true;
     dynamicWeather = next;
-    try { storage.setItem(DYNAMIC_WEATHER_KEY, dynamicWeather ? 'on' : 'off'); } catch {}
+    save(DYNAMIC_WEATHER_KEY, dynamicWeather ? 'on' : 'off');
     return returnToGrid();
   }
 
@@ -558,7 +376,7 @@
     const next = Boolean(enabled);
     if (trafficEnabled === next) return true;
     trafficEnabled = next;
-    try { storage.setItem(TRAFFIC_KEY, trafficEnabled ? 'on' : 'off'); } catch {}
+    save(TRAFFIC_KEY, trafficEnabled ? 'on' : 'off');
     return returnToGrid();
   }
 
@@ -567,47 +385,64 @@
     const next = Boolean(enabled);
     if (takedowns === next) return true;
     takedowns = next;
-    try { storage.setItem(TAKEDOWNS_KEY, takedowns ? 'on' : 'off'); } catch {}
+    save(TAKEDOWNS_KEY, takedowns ? 'on' : 'off');
     return returnToGrid();
   }
 
-  function swingBat(preferredSide = 0) {
-    if (!takedowns || !race || menuOpen || state.mode !== 'racing' || state.crash || batCooldown > 0) return false;
-    batCooldown = 0.55;
+  // Nearest rival inside a box around the player, in metres. side 0 accepts
+  // either flank; otherwise the rival must be on that flank or dead ahead.
+  function batTarget(side, zone) {
+    const halfWidth = window.ApexWorld?.roadHalf || 4.65;
     let target = null, bestRange = Infinity;
     for (const rival of state.rivals) {
       if (rival.eliminated || rival.finishTime != null || rival.crash) continue;
-      const dz = rival.distance - state.distance;
-      const dx = rival.lateral - state.lateral;
-      if (dz >= -2.5 && dz <= 6.2 && Math.abs(dx) <= 0.92) {
-        const range = Math.hypot(dz, dx * 4.65);
-        if (range < bestRange) { bestRange = range; target = rival; }
-      }
+      const along = rival.distance - state.distance;
+      const across = (rival.lateral - state.lateral) * halfWidth;
+      if (along < -zone.behind || along > zone.ahead || Math.abs(across) > zone.side) continue;
+      if (side && across * side < -BAT.inline) continue;
+      const range = Math.hypot(along, across);
+      if (range < bestRange) { bestRange = range; target = rival; }
     }
-    const side = target ? (target.lateral >= state.lateral ? 1 : -1)
+    return target;
+  }
+
+  // Pressing swing commits to a side and starts the wind-up. The blow lands
+  // when the bat arrives, so the rider has to be alongside at that moment.
+  function swingBat(preferredSide = 0) {
+    if (!takedowns || !race || menuOpen || state.mode !== 'racing' || state.crash || batCooldown > 0) return false;
+    if (state.speed < BAT.minSpeed) return false;
+    batCooldown = BAT.cooldown;
+    const aimed = batTarget(0, BAT.aim);
+    const side = aimed ? (aimed.lateral >= state.lateral ? 1 : -1)
       : (preferredSide || (active('left') ? -1 : 1));
-    state.batSwing = { side, age: 0, duration: 0.48, hit: Boolean(target) };
-    if (target) {
-      const targetVz = Math.max(8, target.speed / 3.6 * 0.92);
-      const knockVx = side * 6.4;
-      if (collisions?.knockout) {
-        collisions.knockout(target, side, knockVx, targetVz);
-      } else {
-        target.eliminated = true;
-        target.crashCount = (target.crashCount || 0) + 1;
-        target.crash = { phase: 'fall', age: 0, side, roll: 0, progress: 0, recoveryLeft: 0 };
-        target.lateralVelocity = knockVx;
-      }
-      state.takedownCount = (state.takedownCount || 0) + 1;
-      state.takedownNotice = { name: target.name, until: state.time + 2.4 };
-      playImpact({ type: 'rail', side, severity: 1 });
-      vibrate([30, 20, 90]);
-    } else {
-      beep(310, 0.08);
-    }
+    state.batSwing = { side, age: 0, duration: BAT.duration, contact: BAT.contact, landed: false, hit: false };
+    beep(310, 0.08);
     publish();
     queueFrame();
-    return Boolean(target);
+    return true;
+  }
+
+  function landBat() {
+    const swing = state.batSwing;
+    swing.landed = true;
+    const target = state.crash ? null : batTarget(swing.side, BAT.reach);
+    if (!target) return;
+    swing.hit = true;
+    const targetVz = Math.max(8, target.speed / 3.6 * 0.92);
+    const knockVx = swing.side * 6.4;
+    if (collisions?.knockout) {
+      collisions.knockout(target, swing.side, knockVx, targetVz);
+    } else {
+      target.eliminated = true;
+      target.crashCount = (target.crashCount || 0) + 1;
+      target.crash = { phase: 'fall', age: 0, side: swing.side, roll: 0, progress: 0, recoveryLeft: 0 };
+      target.lateralVelocity = knockVx;
+    }
+    state.takedownCount = (state.takedownCount || 0) + 1;
+    state.takedownNotice = { name: target.name, until: state.time + 2.4 };
+    playImpact({ type: 'rail', side: swing.side, severity: 1 });
+    vibrate([30, 20, 90]);
+    publish();
   }
 
   function setControls(patch) {
@@ -618,13 +453,13 @@
     if (typeof patch.shiftDown === 'string' && patch.shiftDown) controlPrefs.shiftDown = patch.shiftDown;
     if (typeof patch.cameraKey === 'string' && patch.cameraKey) controlPrefs.cameraKey = patch.cameraKey;
     state.controls = { ...controlPrefs };
-    try { storage.setItem(CONTROLS_KEY, JSON.stringify(controlPrefs)); } catch {}
+    save(CONTROLS_KEY, JSON.stringify(controlPrefs));
     publish();
     return true;
   }
 
   function saveChampionship() {
-    try { storage.setItem(CHAMPIONSHIP_KEY, JSON.stringify(championship)); } catch {}
+    save(CHAMPIONSHIP_KEY, JSON.stringify(championship));
   }
 
   function startChampionship() {
@@ -634,7 +469,7 @@
     course = 'sierra';
     weather = weatherByCourse[course];
     window.ApexWorld?.selectCourse?.(course);
-    try { storage.setItem(COURSE_KEY, course); } catch {}
+    save(COURSE_KEY, course);
     return returnToGrid();
   }
 
@@ -682,7 +517,7 @@
   function toggleSound() {
     sound = !sound;
     state.sound = sound;
-    try { storage.setItem(SOUND_KEY, sound ? 'on' : 'off'); } catch {}
+    save(SOUND_KEY, sound ? 'on' : 'off');
     if (sound) unlockAudio();
     updateMotor();
     if (sound) beep(660, 0.07);
@@ -692,7 +527,7 @@
   function cycleCamera() {
     camera = camera === 'chase' ? 'cockpit' : 'chase';
     state.camera = camera;
-    try { storage.setItem(CAMERA_KEY, camera); } catch {}
+    save(CAMERA_KEY, camera);
     updateMotor();
     publish();
     queueFrame();
@@ -729,7 +564,7 @@
       records[model][course][weather] = record;
       state.best = record.time;
       state.bestSplits = record.splits.slice();
-      try { storage.setItem(recordKey(course,weather,model), JSON.stringify(record)); } catch {}
+      save(recordKey(course,weather,model), JSON.stringify(record));
     }
     if (championship.active && !state.eliminated && !state.timedOut) {
       const order = ['sierra', 'coast', 'london'];
@@ -802,36 +637,7 @@
   }
 
   function pollPad() {
-    if (menuOpen) {
-      Object.assign(pad, { armed: false, steer: 0, gas: 0, brake: 0, up: false, down: false });
-      return;
-    }
-    let controller;
-    try {
-      controller = Array.from(window.navigator?.getGamepads?.() ?? []).find(p => p?.connected && p.mapping === 'standard');
-    } catch { /* Gamepads can be unavailable in an embedded browser. */ }
-    if (!controller) {
-      if (pad.id) Object.assign(pad, { id: '', armed: false, steer: 0, gas: 0, brake: 0, up: false, down: false });
-      return;
-    }
-    const id = controller.index + ':' + controller.id;
-    if (pad.id !== id) { pad.id = id; pad.armed = false; }
-    const dead = controlPrefs.deadzone;
-    const axis = controller.axes[0] || 0;
-    const value = i => limit(controller.buttons[i]?.value || 0, 0, 1);
-    const gas = value(7), brake = value(6), up = value(5) > 0.5, down = value(4) > 0.5;
-    if (!pad.armed) {
-      pad.gas = pad.brake = pad.steer = 0;
-      pad.up = up; pad.down = down;
-      pad.armed = gas < 0.04 && brake < 0.04 && Math.abs(axis) < dead && !up && !down;
-      return;
-    }
-    pad.steer = limit(Math.sign(axis) * limit((Math.abs(axis) - dead) / (1 - dead), 0, 1) * controlPrefs.sensitivity, -1, 1);
-    pad.gas = gas < 0.025 ? 0 : gas;
-    pad.brake = brake < 0.025 ? 0 : brake;
-    if (up && !pad.up) shiftGear(1);
-    if (down && !pad.down) shiftGear(-1);
-    pad.up = up; pad.down = down;
+    window.ApexGamepad?.poll(pad, controlPrefs, menuOpen, shiftGear);
   }
 
   function completeStep(start, dt, world) {
@@ -1035,6 +841,7 @@
     if (batCooldown > 0) batCooldown = Math.max(0, batCooldown - dt);
     if (state.batSwing) {
       state.batSwing.age += dt;
+      if (!state.batSwing.landed && state.batSwing.age >= state.batSwing.contact) landBat();
       if (state.batSwing.age >= state.batSwing.duration) state.batSwing = null;
     }
     while (state.mode === 'racing' && dt > 0.0000001) {
@@ -1058,212 +865,7 @@
     ctx.save();
     window.ApexBike?.draw(ctx, width, height, state);
     ctx.restore();
-    if (state.batSwing) {
-      ctx.save();
-      const sw = state.batSwing;
-      const p = Math.min(1, sw.age / sw.duration);
-      const side = sw.side;
-      const cockpit = state.camera === 'cockpit';
-      const smooth = t => t * t * (3 - 2 * t);
-      const lerp = (a, b, t) => a + (b - a) * t;
-      const size = Math.min(width, height);
-      const leanRad = (state.leanAngle || 0) * Math.PI / 180;
-
-      // Exact rider-relative proportions (the chase-view rider is ~24% of screen height)
-      const cx = width * 0.5;
-      const shoulderX = cx + side * size * (cockpit ? 0.24 : 0.056) + leanRad * size * (cockpit ? 0.04 : 0.03);
-      const shoulderY = height * (cockpit ? 0.99 : 0.562);
-      const gripX = cx + side * size * (cockpit ? 0.34 : 0.088);
-      const gripY = height * (cockpit ? 0.86 : 0.625);
-
-      const upperLen = size * (cockpit ? 0.14 : 0.058);
-      const foreLen = size * (cockpit ? 0.13 : 0.055);
-      const batLen = size * (cockpit ? 0.31 : 0.118);
-
-      // Joint angles (2-bone arm IK-style feel: upper arm + forearm + bat)
-      const restU = side > 0 ? Math.PI * 0.34 : Math.PI * 0.66;
-      const restF = side > 0 ? Math.PI * 0.22 : Math.PI * 0.78;
-      const restB = restF - side * 0.2;
-
-      const liftU = side > 0 ? -Math.PI * 0.28 : -Math.PI * 0.72;
-      const liftF = side > 0 ? -Math.PI * 0.58 : -Math.PI * 0.42;
-      const liftB = side > 0 ? -Math.PI * 0.78 : -Math.PI * 0.22;
-
-      const hitU = side > 0 ? Math.PI * 0.04 : Math.PI * 0.96;
-      const hitF = side > 0 ? -Math.PI * 0.05 : Math.PI * 1.05;
-      const hitB = side > 0 ? -Math.PI * 0.10 : Math.PI * 1.10;
-
-      const followU = side > 0 ? Math.PI * 0.14 : Math.PI * 0.86;
-      const followF = side > 0 ? Math.PI * 0.18 : Math.PI * 0.82;
-      const followB = side > 0 ? Math.PI * 0.28 : Math.PI * 0.72;
-
-      let uA, fA, bA, batAlpha = 1, smear = 0;
-      if (p < 0.22) {
-        const t = smooth(p / 0.22);
-        uA = lerp(restU, liftU, t);
-        fA = lerp(restF, liftF, t);
-        bA = lerp(restB, liftB, t);
-        batAlpha = Math.min(1, t * 1.4);
-      } else if (p < 0.48) {
-        const raw = (p - 0.22) / 0.26;
-        const t = 1 - Math.pow(1 - raw, 3);
-        uA = lerp(liftU, hitU, t);
-        fA = lerp(liftF, hitF, t);
-        bA = lerp(liftB, hitB, t);
-        smear = Math.sin(raw * Math.PI);
-      } else if (p < 0.68) {
-        const t = smooth((p - 0.48) / 0.20);
-        uA = lerp(hitU, followU, t);
-        fA = lerp(hitF, followF, t);
-        bA = lerp(hitB, followB, t);
-        smear = 0.25 * (1 - t);
-      } else {
-        const t = smooth((p - 0.68) / 0.32);
-        uA = lerp(followU, restU, t);
-        fA = lerp(followF, restF, t);
-        bA = lerp(followB, restB, t);
-        batAlpha = 1 - t;
-      }
-
-      const elbowX = shoulderX + Math.cos(uA) * upperLen;
-      const elbowY = shoulderY + Math.sin(uA) * upperLen;
-      const wristX = elbowX + Math.cos(fA) * foreLen;
-      const wristY = elbowY + Math.sin(fA) * foreLen;
-
-      // Subtle directional speed blur ONLY along the bat barrel during the strike
-      if (smear > 0.02 && batAlpha > 0.2) {
-        ctx.save();
-        ctx.translate(wristX, wristY);
-        const arcSpan = side * 0.45 * smear;
-        ctx.strokeStyle = sw.hit
-          ? 'rgba(255, 224, 150, ' + (0.34 * smear).toFixed(2) + ')'
-          : 'rgba(240, 244, 248, ' + (0.20 * smear).toFixed(2) + ')';
-        ctx.lineWidth = Math.max(4, batLen * 0.14);
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.arc(0, 0, batLen * 0.78, Math.min(bA, bA - arcSpan), Math.max(bA, bA - arcSpan));
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // Helper for 3D-shaded leather limb segment matching the rider's suit
-      const drawLimb = (x0, y0, x1, y1, r0, r1) => {
-        const dx = x1 - x0, dy = y1 - y0;
-        const len = Math.hypot(dx, dy) || 1;
-        const nx = -dy / len, ny = dx / len;
-        const g = ctx.createLinearGradient(x0 + nx * r0, y0 + ny * r0, x0 - nx * r0, y0 - ny * r0);
-        g.addColorStop(0, '#5a6066');   // sky-lit leather edge
-        g.addColorStop(0.28, '#23262a'); // charcoal leather body
-        g.addColorStop(0.72, '#141618'); // core shadow
-        g.addColorStop(1, '#2d2f33');   // slight bounce light
-        ctx.fillStyle = g;
-        ctx.beginPath();
-        ctx.moveTo(x0 + nx * r0, y0 + ny * r0);
-        ctx.lineTo(x1 + nx * r1, y1 + ny * r1);
-        ctx.arc(x1, y1, r1, Math.atan2(ny, nx), Math.atan2(-ny, -nx), false);
-        ctx.lineTo(x0 - nx * r0, y0 - ny * r0);
-        ctx.arc(x0, y0, r0, Math.atan2(-ny, -nx), Math.atan2(ny, nx), false);
-        ctx.closePath();
-        ctx.fill();
-        // Subtle white/silver shoulder-seam accent matching the suit photo
-        ctx.strokeStyle = 'rgba(215, 220, 224, 0.28)';
-        ctx.lineWidth = Math.max(0.8, r0 * 0.14);
-        ctx.beginPath();
-        ctx.moveTo(x0 + nx * r0 * 0.65, y0 + ny * r0 * 0.65);
-        ctx.lineTo(x1 + nx * r1 * 0.65, y1 + ny * r1 * 0.65);
-        ctx.stroke();
-      };
-
-      const rShoulder = size * (cockpit ? 0.036 : 0.0155);
-      const rElbow = size * (cockpit ? 0.028 : 0.012);
-      const rWrist = size * (cockpit ? 0.022 : 0.0095);
-
-      // Soft contact shadow under arm/bat
-      ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.45)';
-      ctx.shadowBlur = size * 0.012;
-      ctx.shadowOffsetY = size * 0.005;
-
-      // Upper arm & forearm
-      drawLimb(shoulderX, shoulderY, elbowX, elbowY, rShoulder, rElbow);
-      drawLimb(elbowX, elbowY, wristX, wristY, rElbow * 0.96, rWrist);
-
-      // Elbow slider pad
-      ctx.fillStyle = '#2c3035';
-      ctx.beginPath();
-      ctx.arc(elbowX, elbowY, rElbow * 0.85, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Realistic ash-wood baseball bat
-      if (batAlpha > 0.04) {
-        ctx.save();
-        ctx.globalAlpha = batAlpha;
-        ctx.translate(wristX, wristY);
-        ctx.rotate(bA);
-        const bg = ctx.createLinearGradient(0, -batLen * 0.08, 0, batLen * 0.08);
-        bg.addColorStop(0, '#f0d2a2');
-        bg.addColorStop(0.28, '#cfa166');
-        bg.addColorStop(0.68, '#9d6c37');
-        bg.addColorStop(1, '#5e3b1b');
-        // Knob + black taped handle
-        ctx.fillStyle = '#1b1d1f';
-        ctx.beginPath();
-        ctx.arc(-batLen * 0.08, 0, batLen * 0.045, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#222427';
-        ctx.fillRect(-batLen * 0.07, -batLen * 0.026, batLen * 0.30, batLen * 0.052);
-        // Tapered wooden barrel
-        ctx.fillStyle = bg;
-        ctx.beginPath();
-        ctx.moveTo(batLen * 0.22, -batLen * 0.026);
-        ctx.lineTo(batLen * 0.56, -batLen * 0.048);
-        ctx.lineTo(batLen * 0.88, -batLen * 0.068);
-        ctx.quadraticCurveTo(batLen * 1.01, 0, batLen * 0.88, batLen * 0.068);
-        ctx.lineTo(batLen * 0.56, batLen * 0.048);
-        ctx.lineTo(batLen * 0.22, batLen * 0.026);
-        ctx.closePath();
-        ctx.fill();
-        // Specular wood highlight line
-        ctx.strokeStyle = 'rgba(255, 244, 220, 0.55)';
-        ctx.lineWidth = Math.max(0.8, batLen * 0.014);
-        ctx.beginPath();
-        ctx.moveTo(batLen * 0.28, -batLen * 0.022);
-        ctx.lineTo(batLen * 0.86, -batLen * 0.044);
-        ctx.stroke();
-        // Hit spark burst
-        if (sw.hit && p > 0.26 && p < 0.54) {
-          const hp = (p - 0.26) / 0.28;
-          const bx = batLen * 0.84;
-          const sg = ctx.createRadialGradient(bx, 0, 0, bx, 0, batLen * (0.28 + hp * 0.25));
-          sg.addColorStop(0, 'rgba(255, 248, 210, ' + (0.9 * (1 - hp)).toFixed(2) + ')');
-          sg.addColorStop(0.5, 'rgba(255, 190, 90, ' + (0.45 * (1 - hp)).toFixed(2) + ')');
-          sg.addColorStop(1, 'rgba(255, 160, 40, 0)');
-          ctx.fillStyle = sg;
-          ctx.beginPath();
-          ctx.arc(bx, 0, batLen * (0.28 + hp * 0.25), 0, Math.PI * 2);
-          ctx.fill();
-        }
-        ctx.restore();
-      }
-
-      // Contoured racing glove wrapping around the bat handle
-      ctx.save();
-      ctx.translate(wristX, wristY);
-      ctx.rotate(fA);
-      ctx.fillStyle = '#181a1c';
-      ctx.beginPath();
-      ctx.ellipse(0, 0, rWrist * 1.25, rWrist * 0.95, 0, 0, Math.PI * 2);
-      ctx.fill();
-      // Knuckle guard highlight
-      ctx.fillStyle = 'rgba(130, 138, 145, 0.55)';
-      ctx.beginPath();
-      ctx.ellipse(rWrist * 0.25, -rWrist * 0.35, rWrist * 0.55, rWrist * 0.24, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-
-      ctx.restore();
-      ctx.restore();
-    }
+    if (state.batSwing) window.ApexBatSwing?.draw(ctx, width, height, state);
     ctx.save();
     window.ApexTouch?.draw?.(ctx, width, height, state);
     ctx.restore();

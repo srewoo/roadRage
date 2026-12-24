@@ -35,7 +35,8 @@
   const garageControls = [];
   const garageViews = Array.from(document.querySelectorAll('[data-garage-view]'));
   let wasNativeFull = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
-  try { gestureSeen = sessionStorage.getItem('apex-touch-learned') === '1'; } catch {}
+  const report = (scope, error) => window.ApexLog?.warn(scope, error);
+  try { gestureSeen = sessionStorage.getItem('apex-touch-learned') === '1'; } catch (error) { report('session read', error); }
   document.body.classList.toggle('touch-capable', touchCapable);
   nodes['race-canvas'].tabIndex = -1;
   const pad = (n, length=2) => String(n).padStart(length, '0');
@@ -351,7 +352,7 @@
     }
     if (nodes['run-history'] && (ready || finished)) {
       const entries = window.ApexTelemetry.getHistory?.(s.course, weather, s.motorcycle?.model || 'r600') || [];
-      nodes['run-history'].innerHTML = '';
+      nodes['run-history'].replaceChildren();
       if (!entries.length) {
         const li = document.createElement('li');
         li.textContent = 'No completed runs yet.';
@@ -359,7 +360,13 @@
       } else {
         entries.forEach((e, i) => {
           const li = document.createElement('li');
-          li.innerHTML = '<span>#' + (i + 1) + '</span><b>' + time(e.time) + '</b><span>' + e.topSpeed + ' km/h</span><span>' + (e.crashes ? e.crashes + ' crash' : 'Clean') + '</span>';
+          // Saved runs can come from an imported file, so they are set as text.
+          const cells = [['span', '#' + (i + 1)], ['b', time(e.time)], ['span', e.topSpeed + ' km/h'], ['span', e.crashes ? e.crashes + ' crash' : 'Clean']];
+          for (const [tag, text] of cells) {
+            const cell = document.createElement(tag);
+            cell.textContent = text;
+            li.appendChild(cell);
+          }
           nodes['run-history'].appendChild(li);
         });
       }
@@ -511,14 +518,16 @@
   nodes['import-data-btn']?.addEventListener('click',() => nodes['import-data-file']?.click());
   nodes['import-data-file']?.addEventListener('change',e => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    if (file.size > 2 * 1024 * 1024) { content(nodes['data-status'], 'That file is too large to be ride data.'); return; }
     const reader = new FileReader();
     reader.onload = () => {
       try {
         const count = window.ApexTelemetry.importData(String(reader.result));
         content(nodes['data-status'], 'Imported ' + count + ' entries. Reload to apply.');
-      } catch {
-        content(nodes['data-status'], 'Invalid JSON file.');
+      } catch (error) {
+        content(nodes['data-status'], error instanceof SyntaxError ? 'Invalid JSON file.' : error.message);
       }
     };
     reader.readAsText(file);
@@ -542,7 +551,7 @@
   nodes['full-btn'].addEventListener('click',() => {
     if (nativeFull()) {
       const exit = document.exitFullscreen || document.webkitExitFullscreen;
-      try {exit?.call(document)?.catch?.(() => {});} catch {}
+      try {exit?.call(document)?.catch?.(error => report('fullscreen exit', error));} catch (error) { report('fullscreen exit', error); }
     } else requestFullscreen();
   });
   function fullscreenChanged() {
@@ -584,7 +593,7 @@
     touchBlocked = Boolean(input.blocked);
     if (input.active && input.primaryDown && !input.blocked && !gestureSeen) {
       gestureSeen = true;
-      try {sessionStorage.setItem('apex-touch-learned','1');} catch {}
+      try {sessionStorage.setItem('apex-touch-learned','1');} catch (error) { report('session write', error); }
     }
     syncGestureGuide(state);
   });

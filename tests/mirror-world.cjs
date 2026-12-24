@@ -10,7 +10,7 @@ function setup({flat=false,crest=0}={}){
   for(const name of['coast','london'])vm.runInContext(source(name),context);
   if(flat){const ridge=d=>Math.max(0,1-Math.abs(d-150)/8)*crest;window.ApexLondon={course:()=>0,tangent:()=>0,curvature:()=>0,grade:()=>0,elevation:ridge,ground:ridge,coverAt:()=>.2,hasRail:()=>false,section(){}};}
   vm.runInContext(source('world-model'),context);
-  vm.runInContext(source('scenery'),context);
+  for(const name of['scenery-shaders','scenery-textures','scenery-track','scenery-camera','scenery-gl','scenery-fallback','scenery'])vm.runInContext(source(name),context);
   const world=window.ApexWorld;world.selectCourse('london');
   return {world,brush,commands};
 }

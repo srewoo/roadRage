@@ -7,6 +7,14 @@ window.ApexTelemetry = (() => {
   const key = (stage, condition, model) => 'roadRage.telemetry.' + (stage === 'sierra' ? '' : stage + '.') + condition + '.v1' + (model === 'r600' ? '' : '.' + model);
   const historyKey = (stage, condition, model) => 'roadRage.history.' + stage + '.' + condition + '.' + model;
   let motorcycleModel, weather, mode, reference, samples, last, maxSpeed, maxLean, paved, lastBestTime;
+  const report = (scope, error) => window.ApexLog?.warn(scope, error);
+  // Imported files are untrusted. Only keys this game writes are accepted, and
+  // every value is bounded; readers below re-validate what they load.
+  const IMPORT_LIMIT = 2 * 1024 * 1024, IMPORT_KEYS = 600, IMPORT_VALUE = 200000;
+  const IMPORT_KEY = /^roadRage\.[A-Za-z0-9.-]{1,80}$/;
+  const within = (value, low, high) => Number.isFinite(value) && value >= low && value <= high;
+  const validRun = run => Boolean(run) && typeof run === 'object' && within(run.time, 0, 86400) &&
+    within(run.topSpeed, 0, 1000) && (run.crashes === undefined || within(run.crashes, 0, 9999));
 
   function tracePath(points) {
     return points.map(([speed], i) => (i ? 'L' : 'M') + (i * dx) + ' ' + (69 - Math.min(270, speed) * 65 / 270).toFixed(2)).join('');
@@ -52,7 +60,10 @@ window.ApexTelemetry = (() => {
           value.points.every(p => Array.isArray(p) && (p.length === 2 || p.length === 4) && p.every((n, idx) => Number.isFinite(n) && (idx >= 2 || n >= 0)))) {
         reference = value.points;
       }
-    } catch { /* Private browsing can disable local storage. */ }
+    } catch (error) {
+      // Private browsing can disable local storage.
+      report('telemetry read', error);
+    }
     $('best-trace').setAttribute('d', reference ? tracePath(reference) : '');
     $('trace-pb-key').hidden = !reference;
     lastBestTime = s.best;
@@ -61,17 +72,17 @@ window.ApexTelemetry = (() => {
     try {
       const k = historyKey(stage, condition, model);
       const list = JSON.parse(localStorage.getItem(k) || '[]');
-      const next = Array.isArray(list) ? list : [];
+      const next = Array.isArray(list) ? list.filter(validRun) : [];
       next.push(entry);
       next.sort((a, b) => a.time - b.time);
       localStorage.setItem(k, JSON.stringify(next.slice(0, 5)));
-    } catch {}
+    } catch (error) { report('history write', error); }
   }
   function getHistory(stage, condition, model = 'r600') {
     try {
       const list = JSON.parse(localStorage.getItem(historyKey(stage, condition, model)) || '[]');
-      return Array.isArray(list) ? list : [];
-    } catch { return []; }
+      return Array.isArray(list) ? list.filter(validRun) : [];
+    } catch (error) { report('history read', error); return []; }
   }
   function exportData() {
     const data = {};
@@ -82,22 +93,22 @@ window.ApexTelemetry = (() => {
           data[k] = localStorage.getItem(k);
         }
       }
-    } catch {}
+    } catch (error) { report('export read', error); }
     return JSON.stringify({ app: 'roadRage', version: 1, exportedAt: new Date().toISOString(), data }, null, 2);
   }
   function importData(raw) {
+    if (typeof raw !== 'string' || raw.length > IMPORT_LIMIT) throw new Error('Ride data file is too large.');
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
-      throw new Error('Invalid ride data file');
+    if (!parsed || parsed.app !== 'roadRage' || !parsed.data || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
+      throw new Error('Not a roadRage ride data file.');
     }
-    let count = 0;
-    for (const [k, v] of Object.entries(parsed.data)) {
-      if (typeof k === 'string' && k.startsWith('roadRage.') && typeof v === 'string') {
-        localStorage.setItem(k, v);
-        count++;
-      }
-    }
-    return count;
+    const entries = Object.entries(parsed.data);
+    if (entries.length > IMPORT_KEYS) throw new Error('Ride data file has too many entries.');
+    // Saved values are plain tokens or JSON; markup never belongs in either.
+    const accepted = entries.filter(([k, v]) => IMPORT_KEY.test(k) && typeof v === 'string' &&
+      v.length <= IMPORT_VALUE && !/[<>]/.test(v));
+    for (const [k, v] of accepted) localStorage.setItem(k, v);
+    return accepted.length;
   }
   function reset(s) {
     samples = [[0,0]];
@@ -169,7 +180,7 @@ window.ApexTelemetry = (() => {
         });
       }
       if (s.isRecord && samples.length === intervals + 1) {
-        try { localStorage.setItem(key(course, weather, motorcycleModel), JSON.stringify({time:s.time,points:samples})); } catch {}
+        try { localStorage.setItem(key(course, weather, motorcycleModel), JSON.stringify({time:s.time,points:samples})); } catch (error) { report('telemetry write', error); }
       }
     }
     last = {distance:s.distance,time:s.time,speed:s.speed,offroad:s.offroad,lateral:s.lateral,leanAngle:s.leanAngle};

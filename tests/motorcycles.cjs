@@ -34,7 +34,7 @@ function setup({values={},catalogue=true,engineSource,weather='clear',course='si
     };
   }
   const context=vm.createContext({window,document,CustomEvent:DetailEvent,performance:{now:()=>now},requestAnimationFrame:fn=>{nextFrame=fn;},localStorage:{getItem:key=>store.get(key)??null,setItem:(key,value)=>store.set(key,value)}});
-  for(const module of [...(catalogue?['motorcycles']:[]),'collision','race']) vm.runInContext(source(module),context,{filename:module+'.js'});
+  for(const module of [...(catalogue?['motorcycles']:[]),'collision','race','engine-audio']) vm.runInContext(source(module),context,{filename:module+'.js'});
   vm.runInContext(engineSource||source('engine'),context,{filename:'engine.js'});
   const game=window.ApexGame;
   function step(){now+=1000/hz;const callback=nextFrame;nextFrame=null;callback?.(now);return game.getState();}

@@ -71,6 +71,7 @@ Chase a personal best on Sierra Pass, or line up against three riders on Cape Me
 | Brake | `S` or `↓` |
 | Steer | `A` / `D` or `←` / `→` |
 | Shift down / up in manual mode | `Q` / `E` |
+| Swing the bat (with **Takedowns** on) | `F` or `Space` |
 | Change camera | `C` |
 | Pause or resume | `P` or `Escape` |
 
@@ -94,7 +95,28 @@ Release the driving controls after a pause or crash recovery, then apply them ag
 
 All personal bests, telemetry traces, run history, garage setups, and settings are stored locally in your browser. **roadRage** does not require an account or send your ride data to any server.
 
+## Development
+
+You need **Node.js 22+**. The game itself has no runtime dependencies; ESLint is the only development package.
+
+```sh
+npm ci
+npm run build:extension   # builds dist/ and packages dist-extension/
+npm run check             # lint, build and tests, as CI runs them
+```
+
+To try the extension, open `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked**, and select `dist-extension/`. To play in a plain browser tab, serve `dist/` with any static file server.
+
+| Path | Contents |
+| --- | --- |
+| `src/` | Game modules, joined in load order by `build.mjs` |
+| `web/` | Authored page, stylesheet, font and art |
+| `extension/` | Chrome manifest and service worker |
+| `tests/` | Simulation, input, menu and import tests |
+| `native/tvos/` | Apple TV prototype sharing the same simulation |
+| `dist/`, `dist-extension/` | Build output; never edited by hand and not committed |
+
 ---
 
 Licensed under the [MIT License](LICENSE).  
-Typography: **Barlow Condensed** — [font license](dist/assets/OFL.txt).
+Typography: **Barlow Condensed** — [font license](web/assets/OFL.txt).
